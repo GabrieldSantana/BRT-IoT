@@ -1,0 +1,24 @@
+# Arduino / ESP32
+*.ino.*
+*.elf
+*.bin
+*.hex
+*.map
+*.pio/
+build/
+
+# Python / Streamlit
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env/
+.venv/
+*.log
+.ipynb_checkpoints/
+
+# VSCode
+.vscode/
+
+# Outros
+.DS_Store
