@@ -6,6 +6,7 @@
 *.map
 *.pio/
 build/
+*.h
 
 # Python / Streamlit
 __pycache__/
