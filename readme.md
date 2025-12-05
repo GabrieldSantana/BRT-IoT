@@ -1,5 +1,5 @@
 
-# BRT-IoT – Firmware ESP32 (Versão Atualizada)
+# BuSTOP – Firmware ESP32 (Versão Atualizada)
 
 Firmware utilizado para monitoramento ambiental e de lotação em pontos de ônibus do BRT, utilizando sensores conectados a um ESP32.
 
