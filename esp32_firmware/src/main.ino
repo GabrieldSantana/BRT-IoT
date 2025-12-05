@@ -4,19 +4,40 @@
 #include <SPIFFS.h>
 #include "config.h"
 
-// ======== PINOS ========
-#define pinDHT 6
-#define pinTRIG 9
-#define pinECHO 10
+// ======================================================
+// ================== VARIÁVEIS CONFIGURÁVEIS ============
+// ======================================================
 
-// ======== WIFI E API ========
-const char* ssid = SSID;
-const char* password = PASSWORD;
-const char* serverUrl = SERVER_URL;
+// --- PINOS ---
+const int PIN_DHT   = 6;
+const int PIN_TRIG  = 9;
+const int PIN_ECHO  = 10;
 
-// ======== CLASSES ========
+// --- TEMPO ---
+const int WIFI_TIMEOUT_MS = 5000;
+const int LOOP_DELAY_MS   = 40000;
+const int HTTP_TIMEOUT_MS = 15000;
 
-// --- Classe Sensor DHT ---
+// --- SENSOR ULTRASSOM ---
+const int ULTRA_TIMEOUT_US = 25000;
+const float SPEED_SOUND    = 0.034;
+const float DIST_MAX_CM    = 400;
+
+// --- FILTROS DHT ---
+const float TEMP_MIN = -10;
+const float TEMP_MAX = 60;
+const float HUM_MIN  = 0;
+const float HUM_MAX  = 100;
+
+// --- LÓGICA DE CONFORTO ---
+const float CONFORTO_TEMP_LIMITE   = 30.0;
+const float CONFORTO_HUM_LIMITE    = 40.0;
+const int   CONFORTO_PESSOAS_MAX   = 10;
+
+// ======================================================
+// ======================= CLASSES ======================
+// ======================================================
+
 class SensorDHT {
   private:
     DHTesp sensor;
@@ -26,26 +47,19 @@ class SensorDHT {
 
     float getTemperature() {
       TempAndHumidity t = sensor.getTempAndHumidity();
-      return cleanTemperature(t.temperature);
+      if (isnan(t.temperature) || t.temperature < TEMP_MIN || t.temperature > TEMP_MAX)
+        return 0;
+      return t.temperature;
     }
 
     float getHumidity() {
       TempAndHumidity t = sensor.getTempAndHumidity();
-      return cleanHumidity(t.humidity);
-    }
-
-  private:
-    float cleanTemperature(float temp) {
-      if (isnan(temp) || temp < -10 || temp > 60) return 0;
-      return temp;
-    }
-    float cleanHumidity(float hum) {
-      if (isnan(hum) || hum < 0 || hum > 100) return 0;
-      return hum;
+      if (isnan(t.humidity) || t.humidity < HUM_MIN || t.humidity > HUM_MAX)
+        return 0;
+      return t.humidity;
     }
 };
 
-// --- Classe Sensor Ultrassom ---
 class SensorUltrassom {
   private:
     int trig, echo;
@@ -60,145 +74,173 @@ class SensorUltrassom {
       digitalWrite(trig, LOW); delayMicroseconds(2);
       digitalWrite(trig, HIGH); delayMicroseconds(10);
       digitalWrite(trig, LOW);
-      long dur = pulseIn(echo, HIGH, 25000); // timeout 25ms
-      float dist = (dur * 0.034) / 2;
-      if (dist <= 0 || dist > 400) return -1;
+
+      long dur = pulseIn(echo, HIGH, ULTRA_TIMEOUT_US);
+      float dist = (dur * SPEED_SOUND) / 2;
+
+      if (dist <= 0 || dist > DIST_MAX_CM) return -1;
       return dist;
     }
 };
 
-// --- Classe de envio de dados ---
 class DataSender {
   private:
     String url;
+
   public:
     DataSender(String u) { url = u; }
 
-    bool send(float temp, float hum, int pessoas) {
+    bool send(float temp, float hum, int pessoas, bool conforto) {
       if (WiFi.status() != WL_CONNECTED) return false;
 
       HTTPClient http;
-      http.setTimeout(15000);
+      http.setTimeout(HTTP_TIMEOUT_MS);
       http.begin(url);
       http.addHeader("Content-Type", "application/json");
 
+      struct tm timeinfo;
+      getLocalTime(&timeinfo);
+      char timestamp[40];
+      strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+
       String json = "{";
-      json += "\"temperatura\":" + String(temp, 1) + ",";
-      json += "\"umidade\":" + String(hum, 1) + ",";
+      json += "\"parada_id\":\"" + String(PARADA_ID) + "\",";
+      json += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
+      json += "\"timestamp\":\"" + String(timestamp) + "\",";
+      json += "\"temperatura\":" + String(temp,1) + ",";
+      json += "\"umidade\":" + String(hum,1) + ",";
       json += "\"pessoas\":" + String(pessoas);
       json += "}";
 
+      Serial.println(json);
+
       int code = http.POST(json);
+
       if (code > 0 && code < 400) {
         Serial.printf("API respondeu: %d\n", code);
         http.end();
         return true;
-      } else {
-        Serial.printf("Falha ao enviar: %s\n", http.errorToString(code).c_str());
-        http.end();
-        return false;
       }
+
+      Serial.printf("Falha ao enviar: %d | %s\n", code, http.errorToString(code).c_str());
+      http.end();
+      return false;
     }
 };
 
-// ======== BUFFER SPIFFS ========
-void salvarBuffer(float temp, float hum, float pessoas) {
+// ======================================================
+// ====================== BUFFER SPIFFS =================
+// ======================================================
+
+void salvarBuffer(float temp, float hum, int pessoas, bool conforto) {
   File file = SPIFFS.open("/buffer.txt", FILE_APPEND);
-  if (!file) {
-    Serial.println("Erro ao abrir buffer!");
-    return;
-  }
-  String linha = String(temp,1) + "," + String(hum,1) + "," + String(pessoas) + "\n";
+  if (!file) return;
+
+  String linha = String(temp,1) + "," + String(hum,1) + "," + String(pessoas) + "," + (conforto ? "1" : "0") + "\n";
   file.print(linha);
   file.close();
-  Serial.println("Dados salvos no buffer.");
 }
 
 void enviarBuffer(DataSender &sender) {
   File file = SPIFFS.open("/buffer.txt", FILE_READ);
   if (!file) return;
 
-  Serial.println("Enviando dados do buffer...");
-  while(file.available()) {
+  while (file.available()) {
     String linha = file.readStringUntil('\n');
-    if(linha.length() < 3) continue;
+    if (linha.length() < 3) continue;
 
-    float t,h,p;
-    sscanf(linha.c_str(), "%f,%f,%f", &t,&h,&p);
-    if(sender.send(t,h,p)) delay(500);
-    else {
-      Serial.println("Falha ao reenviar buffer, abortando.");
-      file.close();
+    float t, h; int p; int conf;
+    sscanf(linha.c_str(), "%f,%f,%d,%d", &t, &h, &p, &conf);
+
+    if (!sender.send(t, h, p, conf == 1)) {
+      Serial.println("Falha ao reenviar buffer!");
       return;
     }
+    delay(500);
   }
+
   file.close();
   SPIFFS.remove("/buffer.txt");
-  Serial.println("Buffer limpo.");
 }
 
-// ======== FUNÇÃO DE REDE ========
-void connectWiFi() {
-  if(WiFi.status() == WL_CONNECTED) return;
+// ======================================================
+// ======================= WI-FI ========================
+// ======================================================
 
-  Serial.print("Reconectando Wi-Fi");
+void connectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
   WiFi.disconnect(true);
-  WiFi.begin(ssid,password);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
 
   unsigned long start = millis();
-  while(WiFi.status() != WL_CONNECTED && millis() - start < 5000) {
+  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) {
     delay(500);
-    Serial.print(".");
   }
-  Serial.println(WiFi.status() == WL_CONNECTED ? "\nWi-Fi reconectado!" : "\nFalha ao reconectar Wi-Fi.");
 }
 
-// ======== OBJETOS ========
-SensorDHT dht(pinDHT);
-SensorUltrassom us(pinTRIG, pinECHO);
-DataSender sender(serverUrl);
+// ======================================================
+// ================== OBJETOS GLOBAIS ===================
+// ======================================================
 
+// Sensores
+SensorDHT dht(PIN_DHT);
+SensorUltrassom us(PIN_TRIG, PIN_ECHO);
+
+// ---- AQUI ESTÁ A LINHA QUE VOCÊ PEDIU ----
+// Ela usa SERVER_URL vindo do secrets.h
+DataSender sender(SERVER_URL);
+
+// Variáveis globais
 int pessoas = 0;
 
-// ======== SETUP ========
+// ======================================================
+// ================= FUNÇÃO DE CONFORTO =================
+// ======================================================
+
+bool calcularConforto(float temp, float hum, int pessoas) {
+  if ((temp > CONFORTO_TEMP_LIMITE && pessoas > CONFORTO_PESSOAS_MAX) ||
+      hum < CONFORTO_HUM_LIMITE)
+      return false;
+  return true;
+}
+
+// ======================================================
+// ======================= SETUP =========================
+// ======================================================
+
 void setup() {
   Serial.begin(115200);
 
-  if(!SPIFFS.begin(true)) {
-    Serial.println("Erro ao iniciar SPIFFS!");
-    SPIFFS.format();
-    SPIFFS.begin(true);
-  }
+  SPIFFS.begin(true);
 
   connectWiFi();
-  Serial.println("Sistema iniciado!");
+  configTime(-3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
 }
 
-// ======== LOOP PRINCIPAL ========
+// ======================================================
+// ======================== LOOP =========================
+// ======================================================
+
 void loop() {
   float temp = dht.getTemperature();
   float hum = dht.getHumidity();
   float dist = us.getDistance();
 
-  // Contagem simples de pessoas
-  if(dist > 0) pessoas++;
+  if (dist > 0) pessoas++;
 
-  // Serial
-  Serial.printf("Temp: %.1f °C | Hum: %.1f %% | Dist: %.1f cm | Pessoas: %d\n", temp, hum, dist, pessoas);
+  bool conforto = calcularConforto(temp, hum, pessoas);
 
-  // Avisos
-  if(hum < 20) Serial.println("!!! AVISO: UMIDADE BAIXA !!!");
-  if(temp > 30) Serial.println("!!! AVISO: TEMPERATURA ALTA !!!");
+  Serial.printf("Temp: %.1f°C | Hum: %.1f%% | Dist: %.1fcm | Pessoas: %d | Conforto: %s\n",
+                temp, hum, dist, pessoas, conforto ? "Sim" : "Não");
 
-  // Reconecta Wi-Fi se necessário
   connectWiFi();
 
-  // Envio para API ou salva no buffer
-  if(!sender.send(temp, hum, pessoas)) {
-    salvarBuffer(temp, hum, pessoas);
+  if (!sender.send(temp, hum, pessoas, conforto)) {
+    salvarBuffer(temp, hum, pessoas, conforto);
   } else {
     enviarBuffer(sender);
   }
 
-  delay(40000);
+  delay(LOOP_DELAY_MS);
 }

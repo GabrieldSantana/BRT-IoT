@@ -6,7 +6,7 @@
 *.map
 *.pio/
 build/
-*.h
+esp32_firmware/src/config.h
 
 # Python / Streamlit
 __pycache__/
